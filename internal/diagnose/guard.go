@@ -48,8 +48,13 @@ type guardProbeTask struct {
 }
 
 // runGuardProbes is the entry point called by diagnose.Run when --guard is enabled.
-func runGuardProbes(ctx context.Context, cfg *config.Config, timeout time.Duration, onResult func(Result), progress io.Writer) []Result {
-	endpoints := collectAllEndpoints(cfg)
+func runGuardProbes(ctx context.Context, cfg *config.Config, match func(string) bool, timeout time.Duration, onResult func(Result), progress io.Writer) []Result {
+	var endpoints []*core.Endpoint
+	for _, ep := range collectAllEndpoints(cfg) {
+		if match(ep.Provider) {
+			endpoints = append(endpoints, ep)
+		}
+	}
 	if progress != nil {
 		fmt.Fprintf(progress, "Agent Guard: probing %d endpoint(s) with %d active security checks...\n", len(endpoints), len(allGuardProbeTypes))
 	}

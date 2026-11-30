@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"vmr/internal/diagnose"
@@ -22,6 +23,7 @@ func cmdDiagnose(args []string) error {
 	testTimeout := fs.Duration("test-timeout", 15*time.Second, "per-endpoint timeout for the connectivity test")
 	guardProbes := fs.Bool("guard", false, "run Agent Guard active probes against configured endpoints: credential/steganography security checks (tool-call tampering, invisible-rune injection) plus relay fidelity checks (silent context truncation, reasoning stripping, token usage honesty) -- all send real requests and consume real upstream tokens")
 	jsonOut := fs.Bool("json", false, "print results as a JSON array instead of the human-readable listing")
+	providerList := fs.String("provider", "", "only diagnose these providers (comma-separated; a provider name or its api_keys group name)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -30,6 +32,7 @@ func cmdDiagnose(args []string) error {
 		TestRouting: !*noTestRouting,
 		TestTimeout: *testTimeout,
 		GuardProbes: *guardProbes,
+		Providers:   splitList(*providerList),
 		// Progress always goes to stderr, in both output modes: it's pure
 		// "this is still running" narration, never part of the reported
 		// data, so it can't corrupt -json's stdout even when both streams
@@ -52,4 +55,15 @@ func cmdDiagnose(args []string) error {
 		return fmt.Errorf("%d failing check(s)", n)
 	}
 	return nil
+}
+
+// splitList splits a comma-separated flag value, dropping blanks.
+func splitList(v string) []string {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

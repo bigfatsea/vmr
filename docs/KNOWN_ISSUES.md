@@ -1,4 +1,4 @@
-<!-- Ver 2026-10-20 14:05, by Claude Sonnet 5.5 -->
+<!-- Ver 2026-11-30 14:30, by Claude Opus 5.5 -->
 
 # vmr — Known Issues（已知问题与架构取舍清单）
 
@@ -122,6 +122,7 @@
 - **`vmr-quota.json` 的结构损坏整文件拒绝，绝不部分采纳**：静默丢掉一个 provider 的账本比报错更危险。版本戳不匹配、nil account map、null bucket 三者任一即视为损坏，由调用方 WARN + 从零开始。`version` 是真正的门而非「写而不校验」：有版本戳却不校验比没有更危险，下一个人会以为「有版本号所以安全」。
 - **配额周期的惰性重置方向敏感**：只有周期真正前进（`ps > PeriodStart`）才重置计数。NTP 向后校正、VM 快照回滚、容器 TZ 变更都会让周期起点向后跳，而「不等即重置」会抹掉整个计费周期且随下次 Flush 落盘、不可恢复。反方向保留计数并 WARN。
 - **原子写只做文件级 Sync，不做目录 fsync**：全仓的 CreateTemp+Rename 站点（quota 账本、audit 压缩、ctxgraph 解析缓存、reqdetail 证据、journey LLM 缓存）都不 fsync 父目录——掉电时最近一次落盘可能丢失或回退，但代价分别落在「统计计数回退到上次 flush」（quota，文件级 Sync 已做）与「缓存 miss 重算」（其余站点，靠读取侧哈希/schema 校验兜成 miss）各自 best-effort 契约内；目录 fsync 每次落盘多一次系统调用，只把丢失窗口从「最近一个 flush 间隔」缩到零。若未来某站点升级为「不许丢」的契约，在该站点单独补，而不是全仓统一加。
+- **`vmr diagnose -provider` 的一致性检查按 `Issue.Provider` 划定范围，provider 字段为空的 issue 一律保留**（`internal/diagnose/scope.go`）：过滤后只有「属于选中 provider」或「不带 provider 字段（全局 / 模型级 / 重复端点）」的 issue 会被报告、会挡住网络阶段、会计入退出码——这正是该参数存在的意义：一个无关 provider 缺 `api_key` 不应挡住对另一个 provider 的诊断。**已知代价**：「端点重复声明」这个 error 只带 `Model`/`Endpoint` 字段，即使重复的是未选中 provider 的端点，也照样会挡住网络阶段。**不为此给 `config.Issue` 补 provider 字段**：`vmr check`、启动日志和 `/status` 的 alerts 都消费这个结构，为一个罕见且一行即可修复的配置错误改动所有消费方不值得。**重开条件**：出现更多不带 provider 字段、却实际只属于某个 provider 的 error 级 issue。
 - **`fmtutil.DisplayZone` 保持裸 `var`，不封装线程安全访问器**：生产代码零写入点——全仓写入全在 `_test.go` 且相关测试无 `t.Parallel()`，`-race` 全绿。「让测试能确定性覆盖」本就是它存在的理由之一。
 
 ### 1.4 包边界与依赖

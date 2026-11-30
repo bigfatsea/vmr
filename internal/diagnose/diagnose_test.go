@@ -1193,3 +1193,106 @@ models:
 		t.Errorf("result count differs with Progress unset: %d vs %d", len(repSilent.Results), len(rep.Results))
 	}
 }
+
+// TestRun_ProviderFilter_NarrowsEveryPhase: with -provider p1, a broken
+// neighbour (p2: missing api_key on a public host, a SeverityError) neither
+// gates the network phases nor fails the run, and no phase reports p2. p1's
+// one (protocol, provider, model) triple is shared by two virtual models
+// and must still be probed exactly once.
+func TestRun_ProviderFilter_NarrowsEveryPhase(t *testing.T) {
+	ts := echoUpstream(t)
+	defer ts.Close()
+	cfgPath := writeConfig(t, fmt.Sprintf(`
+listen: 127.0.0.1:0
+providers:
+  - {name: p1, base_url: {openai-completions: %q}, api_key: k1}
+  - {name: p2, base_url: {openai-completions: "http://provider.invalid:1/unreachable"}, api_key: ""}
+models:
+  vm1: {endpoints: {openai-completions: [{providers: [p1, p2], models: [m]}]}}
+  vm2: {endpoints: {openai-completions: [{providers: [p1], models: [m]}]}}
+  vm3: {endpoints: {openai-completions: [{providers: [p2], models: [m]}]}}
+`, ts.URL))
+	rep, err := Run(context.Background(), Options{ConfigPath: cfgPath, TestRouting: true, TestTimeout: 5 * time.Second, Providers: []string{"p1"}})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	count := map[string]int{}
+	groups := map[string]bool{}
+	for _, r := range rep.Results {
+		count[r.Phase]++
+		if r.Phase != "config" && strings.Contains(r.Target, "p2") {
+			t.Errorf("filtered-out provider p2 still reported: %+v", r)
+		}
+		if r.Phase == "route" {
+			groups[r.Group] = true
+		}
+	}
+	if count["env"] != 1 {
+		t.Errorf("env results = %d, want 1 (p1 only)", count["env"])
+	}
+	if count["connect"] != 1 {
+		t.Errorf("connect results = %d, want 1 (p1:m shared by vm1/vm2 probed once)", count["connect"])
+	}
+	if count["route"] != 2 || groups[fmtutil.ModelLabel("vm3", "openai-completions")] {
+		t.Errorf("route rows = %d groups=%v, want p1's two rows and no vm3 group", count["route"], groups)
+	}
+	if n := rep.FailCount(); n != 0 {
+		t.Errorf("FailCount() = %d, want 0 — p2's issue is out of scope\n%s", n, FormatTable(rep))
+	}
+}
+
+// TestRun_ProviderFilter_GroupNameSelectsEveryKey: an api_keys group name
+// selects all its expanded "<group>-<label>" entries; one expanded name
+// selects just that key.
+func TestRun_ProviderFilter_GroupNameSelectsEveryKey(t *testing.T) {
+	ts := echoUpstream(t)
+	defer ts.Close()
+	cfgPath := writeConfig(t, fmt.Sprintf(`
+listen: 127.0.0.1:0
+providers:
+  - name: grp
+    base_url: {openai-completions: %q}
+    api_keys:
+      a: sk-aaaaaaaaaaaaaaaa
+      b: sk-bbbbbbbbbbbbbbbb
+  - {name: other, base_url: {openai-completions: %q}, api_key: k1}
+models:
+  vm: {endpoints: {openai-completions: [{providers: [grp, other], models: [m]}]}}
+`, ts.URL, ts.URL))
+	connects := func(names ...string) []string {
+		rep, err := Run(context.Background(), Options{ConfigPath: cfgPath, TestRouting: true, TestTimeout: 5 * time.Second, Providers: names})
+		if err != nil {
+			t.Fatalf("Run(%v): %v", names, err)
+		}
+		var got []string
+		for _, r := range rep.Results {
+			if r.Phase == "connect" {
+				got = append(got, r.Target)
+			}
+		}
+		return got
+	}
+	if got := connects("grp"); len(got) != 2 {
+		t.Errorf("group name: connect targets = %v, want both grp-a and grp-b", got)
+	}
+	if got := connects("grp-a"); len(got) != 1 || !strings.Contains(got[0], "grp-a") {
+		t.Errorf("expanded name: connect targets = %v, want grp-a only", got)
+	}
+	if got := connects("grp-b", "other"); len(got) != 2 {
+		t.Errorf("comma list: connect targets = %v, want grp-b and other", got)
+	}
+}
+
+func TestRun_ProviderFilter_UnknownNameErrors(t *testing.T) {
+	cfgPath := writeConfig(t, `
+listen: 127.0.0.1:0
+providers:
+  - {name: p1, base_url: {openai-completions: "http://127.0.0.1:1"}, api_key: k1}
+models:
+  vm: {endpoints: {openai-completions: [{providers: [p1], models: [m]}]}}
+`)
+	rep, err := Run(context.Background(), Options{ConfigPath: cfgPath, Providers: []string{"nope"}})
+	if rep != nil || err == nil || !strings.Contains(err.Error(), `"nope"`) || !strings.Contains(err.Error(), "p1") {
+		t.Errorf("Run with unknown provider: rep=%v err=%v, want nil report and an error naming it and the known ones", rep, err)
+	}
+}

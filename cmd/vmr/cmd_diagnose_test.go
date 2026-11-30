@@ -86,3 +86,13 @@ func TestCmdDiagnose_MissingConfig(t *testing.T) {
 		t.Error("cmdDiagnose on a missing config should return an error")
 	}
 }
+
+func TestCmdDiagnose_ProviderFlag(t *testing.T) {
+	path := diagnoseConfigYAML(t, "http://127.0.0.1:1/unreachable")
+	if err := cmdDiagnose([]string{"-c", path, "-no-test-routing", "-provider", " p1 ,"}); err != nil {
+		t.Errorf("cmdDiagnose -provider p1: %v", err)
+	}
+	if err := cmdDiagnose([]string{"-c", path, "-no-test-routing", "-provider", "p1,nope"}); err == nil {
+		t.Error("cmdDiagnose -provider with an unknown name should return an error")
+	}
+}

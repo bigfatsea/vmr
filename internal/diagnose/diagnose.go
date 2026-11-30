@@ -72,6 +72,9 @@ type Options struct {
 	TestRouting bool // Phase 3: send a real minimal request to every endpoint (default true; -no-test-routing clears it)
 	TestTimeout time.Duration
 	GuardProbes bool // Phase 5: active security diagnostic probes (--guard)
+	// Providers, if non-empty, narrows every phase to these providers (-provider);
+	// a name matches a provider entry by its own name or its api_keys group name.
+	Providers []string
 	// Progress, if non-nil, gets one line per Phase 2/3 check as it
 	// completes (plus a short header when each phase starts) — Phase 2/3
 	// are the only phases that dial out and can take multiple seconds, so
@@ -116,6 +119,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 
+	scope, err := newProviderScope(cfg, opts.Providers)
+	if err != nil {
+		return nil, err
+	}
+	match := scope.has
+
 	// Absolute path, not whatever -c was given verbatim: "config.yaml"
 	// alone doesn't say which directory it resolved from, and diagnose is
 	// exactly the tool reached for when something looks misconfigured — the
@@ -131,51 +140,14 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	// as the first entry of the Result section below. Only Phase 2/3 dial
 	// out and take long enough to be worth a separate live announcement.
 	rep := &Report{}
-	rep.Results = append(rep.Results, Result{
-		Phase: "config", Target: configPath, Status: StatusOK,
-		Detail: fmt.Sprintf("%d provider(s), %d virtual model(s)", len(cfg.Providers), len(cfg.Models)),
-	})
+	detail := fmt.Sprintf("%d provider(s), %d virtual model(s)", len(cfg.Providers), len(cfg.Models))
+	if len(opts.Providers) > 0 {
+		detail += "; provider filter: " + strings.Join(opts.Providers, ", ")
+	}
+	rep.Results = append(rep.Results, Result{Phase: "config", Target: configPath, Status: StatusOK, Detail: detail})
 
-	// Phase 1b: the same consistency scan `vmr check` runs (missing
-	// api_key, a proxy contradiction that silently resolves to direct, a
-	// duplicate endpoint, …) — config that's structurally valid
-	// (BuildSnapshot above already succeeded) but operationally broken.
-	// A SeverityError issue skips Phase 2/3 entirely: there is no point
-	// dialing out to test connectivity for endpoints a human still needs
-	// to fix the declaration of first — see cfg.Check's doc comment. A
-	// SeverityWarning issue (e.g. a non-loopback listen with no api_keys) is
-	// still reported here, but as StatusWarn, and never gates the network
-	// phases — it's a risk worth surfacing, not a broken config.
-	checkIssues := cfg.Check()
-	for _, is := range checkIssues {
-		target := "global"
-		switch {
-		case is.Field == "endpoint":
-			target = fmt.Sprintf("model %s: %s", is.Model, is.Endpoint)
-		case is.Provider != "":
-			target = "provider " + is.Provider
-		case is.Model != "":
-			target = "model " + is.Model
-		}
-		status := StatusFail
-		if is.Severity == config.SeverityWarning {
-			status = StatusWarn
-		}
-		rep.Results = append(rep.Results, Result{Phase: "check", Target: target, Status: status, Detail: is.Message})
-	}
-	runNetworkChecks := !config.HasErrors(checkIssues)
-	if !runNetworkChecks && opts.Progress != nil {
-		// errCount, not len(checkIssues): a SeverityWarning issue riding
-		// alongside a real error didn't cause this skip, so it shouldn't
-		// inflate the count attributed to it.
-		errCount := 0
-		for _, is := range checkIssues {
-			if is.Severity != config.SeverityWarning {
-				errCount++
-			}
-		}
-		fmt.Fprintf(opts.Progress, "Consistency check: %d issue(s) found — skipping Environment/Connectivity (real network I/O)\n", errCount)
-	}
+	checkResults, runNetworkChecks := scope.checkPhase(cfg, opts.Progress)
+	rep.Results = append(rep.Results, checkResults...)
 
 	// Phase 2: DNS/TLS/proxy/api_key per provider, up to checkConcurrency at
 	// once — sequential here means N unreachable providers each eat a full
@@ -190,6 +162,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	providers := append([]config.Provider(nil), cfg.Providers...)
 	sort.Slice(providers, func(i, j int) bool { return providers[i].Name < providers[j].Name })
 	for _, p := range providers {
+		if !match(p.Name) {
+			continue
+		}
 		for _, protocol := range fmtutil.SortedKeys(p.BaseURL) {
 			providerChecks = append(providerChecks, providerCheck{protocol, p.Name, p})
 		}
@@ -218,7 +193,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		// then sort by protocol/provider/model — so the same provider's
 		// endpoints land next to each other in the report instead of
 		// scattered across wherever each virtual model listed them.
-		keys := collectEndpointTriples(cfg)
+		var keys []epKey
+		for _, k := range collectEndpointTriples(cfg) {
+			if match(k.provider) {
+				keys = append(keys, k)
+			}
+		}
 		sort.Slice(keys, func(i, j int) bool {
 			if keys[i].protocol != keys[j].protocol {
 				return keys[i].protocol < keys[j].protocol
@@ -259,6 +239,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			ordered := route.EffectiveOrder()
 			group := fmtutil.ModelLabel(name, protocol)
 			for _, ep := range ordered {
+				if !match(ep.Provider) {
+					continue
+				}
 				target := fmt.Sprintf("- p=%d. %s", ep.Priority, core.ProviderModel(ep.Provider, ep.Model))
 				status, detail := StatusOK, ""
 				if r, ok := connResults[epKey{protocol, ep.Provider, ep.Model}]; ok && r.Status != StatusOK {
@@ -271,7 +254,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 
 	// Phase 5: active security diagnostic probes (vmr diagnose --guard).
 	if opts.GuardProbes && runNetworkChecks {
-		rep.Results = append(rep.Results, runGuardProbes(ctx, cfg, opts.TestTimeout, onResult, opts.Progress)...)
+		rep.Results = append(rep.Results, runGuardProbes(ctx, cfg, match, opts.TestTimeout, onResult, opts.Progress)...)
 	}
 
 	rep.RanAt = time.Now()
